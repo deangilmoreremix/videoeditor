@@ -1,0 +1,15 @@
+[build]
+  command = "pnpm install && pnpm build"
+  publish = "build/client"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
+# React Router SSR catch-all. Edge functions for /backend/* and /renderer/* run
+# before this rewrite and terminate the request chain, so they take precedence.
+# /api/auth/* is NOT proxied and is served by the SSR function below.
+[[redirects]]
+  from = "/*"
+  to = "/.netlify/functions/server"
+  status = 200

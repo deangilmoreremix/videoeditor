@@ -33,10 +33,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(lifespan=lifespan, redirect_slashes=False)
 
-_ALLOWED_ORIGINS = [
+_BASE_ORIGINS = [
     "https://trykimu.com",
     "http://localhost:5173",  # Vite dev server
 ]
+_EXTRA = [o.strip() for o in (os.getenv("CORS_ALLOW_ORIGINS") or "").split(",") if o.strip()]
+_ALLOWED_ORIGINS = _BASE_ORIGINS + _EXTRA
 
 app.add_middleware(
     CORSMiddleware,
@@ -50,6 +52,11 @@ app.add_middleware(
 @app.get("/beep")
 async def beep() -> dict:
     return {"message": "boop"}
+
+
+@app.get("/health")
+async def health() -> dict:
+    return {"status": "ok"}
 
 
 app.include_router(auth_router)

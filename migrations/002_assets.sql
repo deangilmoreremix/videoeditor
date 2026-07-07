@@ -1,4 +1,4 @@
--- Assets feature: Cloudflare R2 storage with content-addressed deduplication.
+-- Assets feature: Supabase Storage with content-addressed deduplication.
 --
 -- r2_objects  — one row per unique file (SHA-256). Physical storage in R2.
 --               Multiple users can reference the same object.
@@ -9,7 +9,7 @@
 
 CREATE TABLE IF NOT EXISTS r2_objects (
   content_hash  TEXT PRIMARY KEY,           -- SHA-256 hex (64 chars)
-  r2_key        TEXT NOT NULL UNIQUE,       -- e.g. objects/abc123.mp4
+  storage_key        TEXT NOT NULL UNIQUE,       -- e.g. objects/abc123.mp4
   file_size     BIGINT NOT NULL,
   mime_type     TEXT NOT NULL,
   status        TEXT NOT NULL DEFAULT 'pending'
@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS assets (
   user_id          TEXT NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
   project_id       UUID REFERENCES projects(id) ON DELETE SET NULL,
   content_hash     TEXT REFERENCES r2_objects(content_hash),
-  r2_key           TEXT,
+  storage_key           TEXT,
   filename         TEXT,
   file_size        BIGINT,
   mime_type        TEXT,

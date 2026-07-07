@@ -9,14 +9,8 @@ import cors from "cors";
 import fs from "fs";
 import dotenv from "dotenv";
 import { Transform } from "stream";
-import {
-  S3Client,
-  DeleteObjectCommand,
-  CopyObjectCommand,
-  GetObjectCommand,
-} from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import { Upload } from "@aws-sdk/lib-storage";
+import { createClient } from "@supabase/supabase-js";
+import { Readable } from "node:stream";
 import pkg, { type PoolClient } from "pg";
 import { Queue, Worker, QueueEvents, Job } from "bullmq";
 import IORedis from "ioredis";
@@ -42,17 +36,14 @@ dotenv.config({ path: envPath });
 
 // ─── R2 client (S3-compatible) ───────────────────────────────────────────────
 
-const r2 = new S3Client({
-  region: "auto",
-  endpoint: `https://${process.env.R2_ACCOUNT_ID!.trim()}.r2.cloudflarestorage.com`,
-  credentials: {
-    accessKeyId: process.env.R2_ACCESS_KEY_ID!,
-    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
-  },
-});
+const supabase = createClient(
+  process.env.SUPABASE_URL!,
+  process.env.SUPABASE_SERVICE_ROLE_KEY!,
+  { auth: { persistSession: false } },
+);
 
-const ASSETS_BUCKET = process.env.R2_ASSETS_BUCKET!;
-const RENDERS_BUCKET = process.env.R2_RENDERS_BUCKET!;
+const ASSETS_BUCKET = process.env.SUPABASE_ASSETS_BUCKET!;
+const RENDERS_BUCKET = process.env.SUPABASE_RENDERS_BUCKET!;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_ASSET_UPLOAD_BYTES = 500 * 1024 * 1024;
 
@@ -123,8 +114,8 @@ function mimeForCodec(codec: string) {
 interface CachedRenderRow {
   id: string;
   file_name: string;
-  r2_video_key: string;
-  r2_thumb_key: string | null;
+  video_key: string;
+  thumb_key: string | null;
   codec: string;
 }
 
@@ -143,8 +134,8 @@ async function ensureProjectRendersTable(): Promise<void> {
       duration_frames     INT,
       crf                 INT,
       resolution_preset   TEXT,
-      r2_video_key        TEXT NOT NULL,
-      r2_thumb_key        TEXT,
+      video_key        TEXT NOT NULL,
+      thumb_key        TEXT,
       created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
     );
     CREATE INDEX IF NOT EXISTS idx_project_renders_project_created
@@ -168,7 +159,7 @@ async function findCachedRender(
   fingerprint: string,
 ): Promise<CachedRenderRow | null> {
   const { rows } = await db.query(
-    `SELECT id, file_name, r2_video_key, r2_thumb_key, codec
+    `SELECT id, file_name, video_key, thumb_key, codec
      FROM project_renders
      WHERE project_id = $1::uuid AND user_id = $2 AND content_fingerprint = $3
      ORDER BY created_at DESC
@@ -179,34 +170,23 @@ async function findCachedRender(
 }
 
 async function signRenderAssetUrls(
-  row: Pick<CachedRenderRow, "file_name" | "r2_video_key" | "r2_thumb_key" | "codec">,
+  row: Pick<CachedRenderRow, "file_name" | "video_key" | "thumb_key" | "codec">,
 ): Promise<{ downloadUrl: string; previewUrl: string; thumbnailUrl: string | null }> {
   const safeName = row.file_name.replace(/"/g, "");
-  const downloadUrl = await getSignedUrl(
-    r2,
-    new GetObjectCommand({
-      Bucket: RENDERS_BUCKET,
-      Key: row.r2_video_key,
-      ResponseContentDisposition: `attachment; filename="${safeName}"`,
-    }),
-    { expiresIn: 3600 },
-  );
-  const previewUrl = await getSignedUrl(
-    r2,
-    new GetObjectCommand({
-      Bucket: RENDERS_BUCKET,
-      Key: row.r2_video_key,
-      ResponseContentDisposition: `inline; filename="${safeName}"`,
-    }),
-    { expiresIn: 3600 },
-  );
+  const { data: dl } = await supabase.storage
+    .from(RENDERS_BUCKET)
+    .createSignedUrl(row.video_key, 3600, { download: safeName });
+  const downloadUrl = dl?.signedUrl ?? "";
+  const { data: pv } = await supabase.storage
+    .from(RENDERS_BUCKET)
+    .createSignedUrl(row.video_key, 3600, { download: false });
+  const previewUrl = pv?.signedUrl ?? "";
   let thumbnailUrl: string | null = null;
-  if (row.r2_thumb_key) {
-    thumbnailUrl = await getSignedUrl(
-      r2,
-      new GetObjectCommand({ Bucket: RENDERS_BUCKET, Key: row.r2_thumb_key }),
-      { expiresIn: 3600 },
-    );
+  if (row.thumb_key) {
+    const { data: th } = await supabase.storage
+      .from(RENDERS_BUCKET)
+      .createSignedUrl(row.thumb_key, 3600);
+    thumbnailUrl = th?.signedUrl ?? null;
   }
   return { downloadUrl, previewUrl, thumbnailUrl };
 }
@@ -227,13 +207,13 @@ async function deleteRenderR2Objects(
   if (!isUserOwnedRenderKey(videoKey, userId)) {
     throw new Error("Invalid render video key");
   }
-  await r2.send(new DeleteObjectCommand({ Bucket: RENDERS_BUCKET, Key: videoKey }));
+  await supabase.storage.from(RENDERS_BUCKET).remove([videoKey]);
   if (thumbKey) {
     if (!isUserOwnedRenderKey(thumbKey, userId)) {
       console.warn(`Skipping invalid thumb key on render delete: ${thumbKey}`);
     } else {
       try {
-        await r2.send(new DeleteObjectCommand({ Bucket: RENDERS_BUCKET, Key: thumbKey }));
+        await supabase.storage.from(RENDERS_BUCKET).remove([thumbKey]);
       } catch (err) {
         console.warn(`Failed to delete render thumbnail ${thumbKey}:`, err);
       }
@@ -393,19 +373,11 @@ const renderWorker = new Worker<
     await job.updateProgress(92);
 
     const renderKey = `${userId}/${renderJobId}.${ext}`;
-    const fileStream = fs.createReadStream(localOutputPath);
-    const upload = new Upload({
-      client: r2,
-      params: {
-        Bucket: RENDERS_BUCKET,
-        Key: renderKey,
-        Body: fileStream,
-        ContentType: mimeForCodec(codec),
-      },
-      queueSize: 4,
-      partSize: 10 * 1024 * 1024,
-    });
-    await upload.done();
+    const renderBuf = await fs.promises.readFile(localOutputPath);
+    const { error: renderUploadErr } = await supabase.storage
+      .from(RENDERS_BUCKET)
+      .upload(renderKey, renderBuf, { contentType: mimeForCodec(codec), upsert: true });
+    if (renderUploadErr) throw renderUploadErr;
 
     await job.updateProgress(94);
 
@@ -413,17 +385,11 @@ const renderWorker = new Worker<
     let r2ThumbKey: string | null = null;
     if (await extractThumbnail(localOutputPath, thumbPath)) {
       r2ThumbKey = `${userId}/thumbs/${renderJobId}.jpg`;
-      const thumbStream = fs.createReadStream(thumbPath);
-      const thumbUpload = new Upload({
-        client: r2,
-        params: {
-          Bucket: RENDERS_BUCKET,
-          Key: r2ThumbKey,
-          Body: thumbStream,
-          ContentType: "image/jpeg",
-        },
-      });
-      await thumbUpload.done();
+      const thumbBuf = await fs.promises.readFile(thumbPath);
+      const { error: thumbUploadErr } = await supabase.storage
+        .from(RENDERS_BUCKET)
+        .upload(r2ThumbKey, thumbBuf, { contentType: "image/jpeg", upsert: true });
+      if (thumbUploadErr) console.warn("Thumbnail upload failed:", thumbUploadErr);
       try {
         fs.unlinkSync(thumbPath);
       } catch {
@@ -436,7 +402,7 @@ const renderWorker = new Worker<
     const { rows: insertRows } = await db.query(
       `INSERT INTO project_renders (
          project_id, user_id, render_job_id, content_fingerprint, file_name, codec,
-         width, height, duration_frames, crf, resolution_preset, r2_video_key, r2_thumb_key
+         width, height, duration_frames, crf, resolution_preset, video_key, thumb_key
        ) VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
        RETURNING id`,
       [
@@ -459,8 +425,8 @@ const renderWorker = new Worker<
 
     const { downloadUrl } = await signRenderAssetUrls({
       file_name: downloadFileName,
-      r2_video_key: renderKey,
-      r2_thumb_key: r2ThumbKey,
+      video_key: renderKey,
+      thumb_key: r2ThumbKey,
       codec,
     });
 
@@ -522,25 +488,24 @@ app.get("/renderer/assets/:assetId/file", async (req: Request, res: Response): P
     return;
   }
   try {
-    const { rows } = await db.query<{ r2_key: string; mime_type: string }>(
-      `SELECT r2_key, mime_type FROM assets WHERE id = $1 AND deleted_at IS NULL AND status = 'ready' LIMIT 1`,
+    const { rows } = await db.query<{ storage_key: string; mime_type: string }>(
+      `SELECT storage_key, mime_type FROM assets WHERE id = $1 AND deleted_at IS NULL AND status = 'ready' LIMIT 1`,
       [assetId],
     );
     if (rows.length === 0) {
       res.status(404).end();
       return;
     }
-    const object = await r2.send(new GetObjectCommand({ Bucket: ASSETS_BUCKET, Key: rows[0].r2_key }));
-    const body = object.Body as NodeJS.ReadableStream | undefined;
-    if (!body || typeof (body as { pipe?: unknown }).pipe !== "function") {
-      res.status(500).end();
+    const { data: assetBlob, error: assetErr } = await supabase.storage
+      .from(ASSETS_BUCKET)
+      .download(rows[0].storage_key);
+    if (assetErr || !assetBlob) {
+      res.status(404).end();
       return;
     }
-    res.setHeader("Content-Type", object.ContentType || rows[0].mime_type || "application/octet-stream");
+    res.setHeader("Content-Type", assetBlob.type || rows[0].mime_type || "application/octet-stream");
     res.setHeader("Cache-Control", "private, max-age=300");
-    if (typeof object.ContentLength === "number") res.setHeader("Content-Length", String(object.ContentLength));
-    body.on("error", () => { if (!res.headersSent) res.status(500).end(); else res.end(); });
-    body.pipe(res);
+    Readable.fromWeb(assetBlob.stream() as unknown as Parameters<typeof Readable.fromWeb>[0]).pipe(res);
   } catch (err) {
     console.error("renderer asset proxy error:", err);
     res.status(500).end();
@@ -586,31 +551,39 @@ app.get("/assets", async (req: Request, res: Response): Promise<void> => {
       height: number | null;
       duration_seconds: number | null;
       created_at: Date | string;
+      storage_key: string;
     }>(
-      `SELECT id, filename, media_type, mime_type, file_size, width, height, duration_seconds, created_at
-         FROM assets
-        WHERE user_id = $1
-          AND deleted_at IS NULL
-          AND status = 'ready'
-          AND ($2::uuid IS NULL OR project_id = $2::uuid)
-        ORDER BY created_at DESC`,
-      [userId, projectId],
+      `SELECT id, filename, media_type, mime_type, file_size, width, height, duration_seconds, created_at, storage_key
+          FROM assets
+         WHERE user_id = $1
+           AND deleted_at IS NULL
+           AND status = 'ready'
+           AND ($2::uuid IS NULL OR project_id = $2::uuid)
+         ORDER BY created_at DESC`,
+       [userId, projectId],
+     );
+
+    const assets = await Promise.all(
+      rows.map(async (row) => {
+        const { data } = await supabase.storage
+          .from(ASSETS_BUCKET)
+          .createSignedUrl(row.storage_key, 3600);
+        return {
+          id: row.id,
+          filename: row.filename,
+          mediaType: row.media_type,
+          mimeType: row.mime_type,
+          fileSize: row.file_size ? Number(row.file_size) : null,
+          width: row.width,
+          height: row.height,
+          durationInSeconds: row.duration_seconds,
+          createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+          assetUrl: data?.signedUrl ?? getAssetUrl(row.id),
+        };
+      }),
     );
 
-    res.json({
-      assets: rows.map((row) => ({
-        id: row.id,
-        filename: row.filename,
-        mediaType: row.media_type,
-        mimeType: row.mime_type,
-        fileSize: row.file_size ? Number(row.file_size) : null,
-        width: row.width,
-        height: row.height,
-        durationInSeconds: row.duration_seconds,
-        createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
-        assetUrl: getAssetUrl(row.id),
-      })),
-    });
+    res.json({ assets });
   } catch (err) {
     console.error("list assets error:", err);
     res.status(500).json({ error: "Failed to list assets" });
@@ -626,8 +599,8 @@ app.get("/assets/:assetId/file", async (req: Request, res: Response): Promise<vo
 
   const { assetId } = req.params;
   try {
-    const { rows } = await db.query<{ r2_key: string; mime_type: string }>(
-      `SELECT r2_key, mime_type
+    const { rows } = await db.query<{ storage_key: string; mime_type: string }>(
+      `SELECT storage_key, mime_type
          FROM assets
         WHERE id = $1
           AND user_id = $2
@@ -642,28 +615,24 @@ app.get("/assets/:assetId/file", async (req: Request, res: Response): Promise<vo
       return;
     }
 
-    const r2Key = rows[0].r2_key;
+    const storageKey = rows[0].storage_key;
     const mimeType = rows[0].mime_type || "application/octet-stream";
-    const object = await r2.send(
-      new GetObjectCommand({
-        Bucket: ASSETS_BUCKET,
-        Key: r2Key,
-      }),
-    );
+    const { data: assetBlob, error: assetErr } = await supabase.storage
+      .from(ASSETS_BUCKET)
+      .download(storageKey);
 
-    const body = object.Body as NodeJS.ReadableStream | undefined;
-    if (!body || typeof (body as { pipe?: unknown }).pipe !== "function") {
-      res.status(500).json({ error: "Invalid asset stream" });
+    if (assetErr || !assetBlob) {
+      res.status(500).json({ error: "Failed to fetch asset file" });
       return;
     }
 
-    res.setHeader("Content-Type", object.ContentType || mimeType);
+    res.setHeader("Content-Type", assetBlob.type || mimeType);
     res.setHeader("Cache-Control", "private, max-age=60");
-    if (typeof object.ContentLength === "number") {
-      res.setHeader("Content-Length", String(object.ContentLength));
-    }
 
-    body.on("error", (streamErr) => {
+    const nodeStream = Readable.fromWeb(
+      assetBlob.stream() as unknown as Parameters<typeof Readable.fromWeb>[0],
+    );
+    nodeStream.on("error", (streamErr) => {
       console.error("asset stream error:", streamErr);
       if (!res.headersSent) {
         res.status(500).json({ error: "Asset stream failed" });
@@ -671,8 +640,7 @@ app.get("/assets/:assetId/file", async (req: Request, res: Response): Promise<vo
         res.end();
       }
     });
-
-    body.pipe(res);
+    nodeStream.pipe(res);
   } catch (err) {
     console.error("get asset file error:", err);
     res.status(500).json({ error: "Failed to fetch asset file" });
@@ -720,7 +688,7 @@ app.post("/assets/initiate-upload", async (req: Request, res: Response): Promise
     // Upsert into r2_objects. If a row already exists with this hash, the
     // no-op UPDATE still triggers RETURNING so we get back the current status.
     const { rows: objRows } = await db.query<{ status: string }>(
-      `INSERT INTO r2_objects (content_hash, r2_key, file_size, mime_type, status)
+      `INSERT INTO r2_objects (content_hash, storage_key, file_size, mime_type, status)
        VALUES ($1, $2, $3, $4, 'pending')
        ON CONFLICT (content_hash)
          DO UPDATE SET content_hash = EXCLUDED.content_hash
@@ -734,7 +702,7 @@ app.post("/assets/initiate-upload", async (req: Request, res: Response): Promise
       // ── Fast-path: file already in R2 — create per-user asset record only ──
       await db.query(
         `INSERT INTO assets
-           (id, user_id, project_id, content_hash, r2_key, filename, file_size,
+           (id, user_id, project_id, content_hash, storage_key, filename, file_size,
             mime_type, media_type, status)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'ready')
          ON CONFLICT (id) DO NOTHING`,
@@ -752,24 +720,32 @@ app.post("/assets/initiate-upload", async (req: Request, res: Response): Promise
       );
 
       console.log(`⚡ Dedup hit: ${filename} (${contentHash.slice(0, 8)}…)`);
-      res.json({ alreadyExists: true, assetId, assetUrl: getAssetUrl(assetId) });
+      const { data: dl } = await supabase.storage.from(ASSETS_BUCKET).createSignedUrl(r2Key, 3600);
+      res.json({ alreadyExists: true, assetId, assetUrl: dl?.signedUrl ?? getAssetUrl(assetId), uploadUrl: null });
       return;
     }
 
     // ── Normal path: create asset record in 'uploading' state ───────────────
     await db.query(
       `INSERT INTO assets
-         (id, user_id, project_id, content_hash, r2_key, filename, file_size,
+         (id, user_id, project_id, content_hash, storage_key, filename, file_size,
           mime_type, media_type, status)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'uploading')
        ON CONFLICT (id) DO UPDATE
-         SET content_hash=$4, r2_key=$5, filename=$6, file_size=$7,
+         SET content_hash=$4, storage_key=$5, filename=$6, file_size=$7,
              mime_type=$8, media_type=$9, status='uploading'`,
       [assetId, userId, projectId ?? null, contentHash, r2Key, filename, fileSize || null, mimeType, mediaType || null],
     );
 
     console.log(`📤 Upload initiated: ${filename} → ${r2Key}`);
-    res.json({ assetId, r2Key, assetUrl: getAssetUrl(assetId) });
+    const { data: up } = await supabase.storage.from(ASSETS_BUCKET).createSignedUploadUrl(r2Key);
+    const { data: dl } = await supabase.storage.from(ASSETS_BUCKET).createSignedUrl(r2Key, 3600);
+    res.json({
+      assetId,
+      r2Key,
+      assetUrl: dl?.signedUrl ?? getAssetUrl(assetId),
+      uploadUrl: up?.signedUrl ?? null,
+    });
   } catch (err) {
     console.error("initiate-upload error:", err);
     res.status(500).json({ error: "Failed to initiate upload" });
@@ -801,8 +777,8 @@ app.put(
     }
 
     try {
-      const { rows } = await db.query<{ r2_key: string; mime_type: string; content_hash: string | null }>(
-        `SELECT r2_key, mime_type, content_hash
+      const { rows } = await db.query<{ storage_key: string; mime_type: string; content_hash: string | null }>(
+        `SELECT storage_key, mime_type, content_hash
            FROM assets
           WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL`,
         [assetId, userId],
@@ -813,7 +789,7 @@ app.put(
         return;
       }
 
-      const r2Key = rows[0].r2_key;
+      const r2Key = rows[0].storage_key;
       const fallbackMimeType = rows[0].mime_type || "application/octet-stream";
       const reqMimeType = req.headers["content-type"];
       const contentType = typeof reqMimeType === "string" ? reqMimeType : fallbackMimeType;
@@ -838,26 +814,16 @@ app.put(
       });
       req.pipe(sizeGuardStream);
 
-      const upload = new Upload({
-        client: r2,
-        params: {
-          Bucket: ASSETS_BUCKET,
-          Key: r2Key,
-          Body: sizeGuardStream,
-          ContentType: contentType,
-        },
-        queueSize: 4,
-        partSize: 10 * 1024 * 1024,
-      });
-      await upload.done();
+      await supabase.storage
+        .from(ASSETS_BUCKET)
+        .upload(r2Key, Readable.toWeb(sizeGuardStream) as unknown as BodyInit, {
+          contentType,
+          upsert: true,
+          duplex: "half",
+        });
 
       if (actualFileSize === 0) {
-        await r2.send(
-          new DeleteObjectCommand({
-            Bucket: ASSETS_BUCKET,
-            Key: r2Key,
-          }),
-        );
+        await supabase.storage.from(ASSETS_BUCKET).remove([r2Key]);
         res.status(400).json({ error: "File body is required" });
         return;
       }
@@ -914,7 +880,7 @@ app.post("/assets/complete-upload", async (req: Request, res: Response): Promise
 
   try {
     const { rows: lookup } = await db.query(
-      "SELECT r2_key, content_hash FROM assets WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL",
+      "SELECT storage_key, content_hash FROM assets WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL",
       [assetId, userId],
     );
 
@@ -972,13 +938,13 @@ app.get("/storage", async (req: Request, res: Response): Promise<void> => {
 });
 
 type AssetDeleteRow = {
-  r2_key: string | null;
+  storage_key: string | null;
   content_hash: string | null;
   status: string;
 };
 
 async function shouldDeleteR2Object(client: PoolClient, row: AssetDeleteRow): Promise<boolean> {
-  if (!row.r2_key || row.status !== "ready") return false;
+  if (!row.storage_key || row.status !== "ready") return false;
 
   if (row.content_hash) {
     await client.query("SELECT 1 FROM r2_objects WHERE content_hash=$1 FOR UPDATE", [row.content_hash]);
@@ -998,15 +964,15 @@ async function shouldDeleteR2Object(client: PoolClient, row: AssetDeleteRow): Pr
 
   await client.query(
     `SELECT 1 FROM assets
-      WHERE r2_key=$1 AND deleted_at IS NULL AND status='ready'
+      WHERE storage_key=$1 AND deleted_at IS NULL AND status='ready'
       FOR UPDATE`,
-    [row.r2_key],
+    [row.storage_key],
   );
 
   const { rows: directRefRows } = await client.query<{ count: string }>(
     `SELECT COUNT(*) AS count FROM assets
-      WHERE r2_key=$1 AND deleted_at IS NULL AND status='ready'`,
-    [row.r2_key],
+      WHERE storage_key=$1 AND deleted_at IS NULL AND status='ready'`,
+    [row.storage_key],
   );
   const remainingDirect = parseInt(directRefRows[0]?.count ?? "0", 10);
   return remainingDirect === 0;
@@ -1037,7 +1003,7 @@ app.delete("/projects/:projectId", async (req: Request, res: Response): Promise<
     }
 
     const { rows: assetRows } = await client.query<AssetDeleteRow>(
-      `SELECT r2_key, content_hash, status
+      `SELECT storage_key, content_hash, status
          FROM assets
         WHERE project_id=$1 AND user_id=$2 AND deleted_at IS NULL
         FOR UPDATE`,
@@ -1055,19 +1021,19 @@ app.delete("/projects/:projectId", async (req: Request, res: Response): Promise<
     const handledDirectKeys = new Set<string>();
 
     for (const assetRow of assetRows) {
-      if (!assetRow.r2_key || assetRow.status !== "ready") continue;
+      if (!assetRow.storage_key || assetRow.status !== "ready") continue;
 
       if (assetRow.content_hash) {
         if (handledHashes.has(assetRow.content_hash)) continue;
         handledHashes.add(assetRow.content_hash);
       } else {
-        if (handledDirectKeys.has(assetRow.r2_key)) continue;
-        handledDirectKeys.add(assetRow.r2_key);
+        if (handledDirectKeys.has(assetRow.storage_key)) continue;
+        handledDirectKeys.add(assetRow.storage_key);
       }
 
       const deleteObject = await shouldDeleteR2Object(client, assetRow);
       if (deleteObject) {
-        r2KeysToDelete.add(assetRow.r2_key);
+        r2KeysToDelete.add(assetRow.storage_key);
       }
     }
 
@@ -1084,7 +1050,7 @@ app.delete("/projects/:projectId", async (req: Request, res: Response): Promise<
 
   for (const r2Key of r2KeysToDelete) {
     try {
-      await r2.send(new DeleteObjectCommand({ Bucket: ASSETS_BUCKET, Key: r2Key }));
+      await supabase.storage.from(ASSETS_BUCKET).remove([r2Key]);
       console.log(`🗑️ R2 object removed after project delete: ${r2Key}`);
     } catch (r2Err) {
       console.warn(`⚠️ Failed to delete R2 object ${r2Key} after project delete:`, r2Err);
@@ -1099,7 +1065,7 @@ app.delete("/projects/:projectId", async (req: Request, res: Response): Promise<
 // - For deduped assets: object is deleted only when no active row references
 //   the same content_hash.
 // - For direct/copy assets (no content_hash): object is deleted only when no
-//   active row references the same r2_key.
+//   active row references the same storage_key.
 
 app.delete("/assets/:assetId", async (req: Request, res: Response): Promise<void> => {
   const userId = await getAuthenticatedUserId(req);
@@ -1115,8 +1081,8 @@ app.delete("/assets/:assetId", async (req: Request, res: Response): Promise<void
     await client.query("BEGIN");
 
     // Fetch and lock the asset row
-    const { rows } = await client.query<{ r2_key: string; content_hash: string | null; status: string }>(
-      "SELECT r2_key, content_hash, status FROM assets WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL FOR UPDATE",
+    const { rows } = await client.query<{ storage_key: string; content_hash: string | null; status: string }>(
+      "SELECT storage_key, content_hash, status FROM assets WHERE id=$1 AND user_id=$2 AND deleted_at IS NULL FOR UPDATE",
       [assetId, userId],
     );
 
@@ -1126,7 +1092,7 @@ app.delete("/assets/:assetId", async (req: Request, res: Response): Promise<void
       return;
     }
 
-    const r2Key: string = rows[0].r2_key;
+    const r2Key: string = rows[0].storage_key;
     const contentHash: string | null = rows[0].content_hash;
     const assetStatus: string = rows[0].status;
 
@@ -1134,7 +1100,7 @@ app.delete("/assets/:assetId", async (req: Request, res: Response): Promise<void
     await client.query("UPDATE assets SET deleted_at=now() WHERE id=$1", [assetId]);
 
     const shouldDeleteObject = await shouldDeleteR2Object(client, {
-      r2_key: r2Key,
+      storage_key: r2Key,
       content_hash: contentHash,
       status: assetStatus,
     });
@@ -1144,7 +1110,7 @@ app.delete("/assets/:assetId", async (req: Request, res: Response): Promise<void
     // Delete R2 object outside the transaction (network call should not hold a DB lock)
     if (shouldDeleteObject) {
       try {
-        await r2.send(new DeleteObjectCommand({ Bucket: ASSETS_BUCKET, Key: r2Key }));
+        await supabase.storage.from(ASSETS_BUCKET).remove([r2Key]);
         console.log(`🗑️ R2 object removed: ${r2Key}`);
       } catch (r2Err) {
         // Log but don't fail — DB is already consistent, orphaned R2 objects are benign
@@ -1188,24 +1154,18 @@ app.post("/assets/:assetId/clone", async (req: Request, res: Response): Promise<
     }
 
     const source = rows[0];
-    const sourceKey: string = source.r2_key;
+    const sourceKey: string = source.storage_key;
     const ext = path.extname(sourceKey);
     const newAssetId = generateUUID();
     const newR2Key = `${userId}/${newAssetId}${ext}`;
 
-    await r2.send(
-      new CopyObjectCommand({
-        CopySource: `${ASSETS_BUCKET}/${sourceKey}`,
-        Bucket: ASSETS_BUCKET,
-        Key: newR2Key,
-      }),
-    );
+    await supabase.storage.from(ASSETS_BUCKET).copy(sourceKey, newR2Key);
 
     const newFilename = suffix ? `${path.basename(source.filename, ext)} ${suffix}${ext}` : source.filename;
 
     const { rows: newRows } = await db.query(
       `INSERT INTO assets
-         (id, user_id, project_id, r2_key, filename, file_size, mime_type,
+         (id, user_id, project_id, storage_key, filename, file_size, mime_type,
           media_type, duration_seconds, width, height, status)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'ready')
        RETURNING *`,
@@ -1387,7 +1347,7 @@ app.get("/projects/:projectId/renders", async (req: Request, res: Response): Pro
 
   try {
     const { rows } = await db.query(
-      `SELECT id, file_name, codec, width, height, r2_video_key, r2_thumb_key, created_at
+      `SELECT id, file_name, codec, width, height, video_key, thumb_key, created_at
        FROM project_renders
        WHERE project_id = $1::uuid AND user_id = $2
        ORDER BY created_at DESC
@@ -1399,8 +1359,8 @@ app.get("/projects/:projectId/renders", async (req: Request, res: Response): Pro
       rows.map(async (row) => {
         const urls = await signRenderAssetUrls({
           file_name: row.file_name as string,
-          r2_video_key: row.r2_video_key as string,
-          r2_thumb_key: (row.r2_thumb_key as string | null) ?? null,
+          video_key: row.video_key as string,
+          thumb_key: (row.thumb_key as string | null) ?? null,
           codec: row.codec as string,
         });
         return {
@@ -1447,7 +1407,7 @@ app.delete(
 
     try {
       const { rows } = await db.query(
-        `SELECT r2_video_key, r2_thumb_key
+        `SELECT video_key, thumb_key
          FROM project_renders
          WHERE id = $1::uuid AND project_id = $2::uuid AND user_id = $3`,
         [renderId, projectId, userId],
@@ -1457,8 +1417,8 @@ app.delete(
         return;
       }
 
-      const videoKey = rows[0].r2_video_key as string;
-      const thumbKey = (rows[0].r2_thumb_key as string | null) ?? null;
+      const videoKey = rows[0].video_key as string;
+      const thumbKey = (rows[0].thumb_key as string | null) ?? null;
 
       await db.query(
         `DELETE FROM project_renders

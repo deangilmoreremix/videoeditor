@@ -303,13 +303,17 @@ export const useMediaBin = (handleDeleteScrubbersByMediaBinId: (mediaBinId: stri
         const initiateResult = (await initiateRes.json()) as {
           alreadyExists?: boolean;
           assetUrl: string;
+          uploadUrl?: string | null;
         };
 
         if (!initiateResult.alreadyExists) {
-          // Step 3: Upload raw bytes to renderer (same-origin) to avoid browser↔R2 CORS
+          // Step 3: Upload raw bytes. Prefer a direct-to-Supabase signed URL
+          // (returned by the renderer) so large files bypass the frontend host's
+          // proxy; fall back to the same-origin renderer endpoint otherwise.
+          const directUrl = initiateResult.uploadUrl ?? null;
           await new Promise<void>((resolve, reject) => {
             const xhr = new XMLHttpRequest();
-            xhr.open("PUT", `/renderer/assets/upload/${id}`);
+            xhr.open("PUT", directUrl ?? `/renderer/assets/upload/${id}`);
             xhr.setRequestHeader("Content-Type", file.type);
             xhr.upload.onprogress = (e) => {
               if (e.lengthComputable) {
@@ -319,8 +323,9 @@ export const useMediaBin = (handleDeleteScrubbersByMediaBinId: (mediaBinId: stri
                 );
               }
             };
-            xhr.onload = () => (xhr.status < 300 ? resolve() : reject(new Error(`Upload failed: ${xhr.status}`)));
-            xhr.onerror = () => reject(new Error("Network error during R2 upload"));
+            xhr.onload = () =>
+              xhr.status < 300 ? resolve() : reject(new Error(`Upload failed: ${xhr.status}`));
+            xhr.onerror = () => reject(new Error("Network error during upload"));
             xhr.send(file);
           });
 

@@ -1,4 +1,4 @@
--- Export history per project (video + thumbnail in R2, keyed by content fingerprint).
+-- Export history per project (video + thumbnail in Supabase Storage, keyed by content fingerprint).
 CREATE TABLE IF NOT EXISTS project_renders (
   id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id          UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -12,8 +12,8 @@ CREATE TABLE IF NOT EXISTS project_renders (
   duration_frames     INT,
   crf                 INT,
   resolution_preset   TEXT,
-  r2_video_key        TEXT NOT NULL,
-  r2_thumb_key        TEXT,
+  video_key        TEXT NOT NULL,
+  thumb_key        TEXT,
   created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
